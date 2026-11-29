@@ -27,7 +27,7 @@
 #include <stdarg.h>
 
 #define APPNAME L"CornerBtn"
-#define APPVER L"2.18.0"
+#define APPVER L"2.18.1"
 #define IDI_APP 100
 #define MAXE 300
 #define NSEC 5
@@ -824,6 +824,36 @@ static int g_ovTick, g_ovNum;
 static wchar_t g_ovCap[128];
 static HWND g_ovCapWnd;
 static HWND g_ovWnd;
+static struct { const BYTE *ids; int n, votes[64]; } g_dv;
+static BOOL CALLBACK DeskVoteEnum(HWND h, LPARAM l) { /* каждое обычное окно на текущем столе «голосует» за свой стол */
+    (void)l;
+    if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+    LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) return TRUE;
+    if (IsOurs(h) || BadClass(h)) return TRUE;
+    wchar_t cls[80];
+    GetClassNameW(h, cls, 80);
+    if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd") || !wcscmp(cls, L"Windows.UI.Core.CoreWindow")) return TRUE;
+    if (GetWindowTextLengthW(h) == 0) return TRUE;
+    DWORD ck = 0;
+    DwmGetWindowAttribute(h, 14 /* DWMWA_CLOAKED */, &ck, sizeof ck);
+    if (ck || !g_vdm) return TRUE;
+    BOOL on = FALSE;
+    GUID id;
+    if (FAILED(g_vdm->v->IsWindowOnCurrentVirtualDesktop(g_vdm, h, &on)) || !on) return TRUE;
+    if (FAILED(g_vdm->v->GetWindowDesktopId(g_vdm, h, &id))) return TRUE;
+    for (int i = 0; i < g_dv.n; i++) if (!memcmp(g_dv.ids + i * 16, &id, 16)) { g_dv.votes[i]++; break; }
+    return TRUE;
+}
+static int DeskIdxByWindows(const BYTE *ids, int n) { /* текущий стол по окнам: в реестре его нет, пока стол реально не переключали */
+    int best = -1, mx = 0;
+    memset(&g_dv, 0, sizeof g_dv);
+    g_dv.ids = ids;
+    g_dv.n = n > 64 ? 64 : n;
+    EnumWindows(DeskVoteEnum, 0);
+    for (int i = 0; i < g_dv.n; i++) if (g_dv.votes[i] > mx) { mx = g_dv.votes[i]; best = i; }
+    return best;
+}
 static int DeskInfo(int *idx) { /* число столов и индекс текущего (из реестра); idx=-1 если не определён */
     BYTE ids[16 * 64];
     int n = 0;
@@ -846,6 +876,10 @@ static int DeskInfo(int *idx) { /* число столов и индекс те�
     GUID cur;
     if (ReadCurDesk(&cur))
         for (int i = 0; i < n; i++) if (!memcmp(ids + i * 16, &cur, 16)) { *idx = i; break; }
+    if (*idx < 0) { /* в реестре текущего стола нет: один стол — это он, иначе определяем по окнам */
+        if (n == 1) *idx = 0;
+        else { int w = DeskIdxByWindows(ids, n); if (w >= 0) *idx = w; }
+    }
     return n;
 }
 static LRESULT CALLBACK OvProc(HWND h, UINT m, WPARAM w, LPARAM l) {
