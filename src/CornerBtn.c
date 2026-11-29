@@ -27,7 +27,7 @@
 #include <stdarg.h>
 
 #define APPNAME L"CornerBtn"
-#define APPVER L"2.18.1"
+#define APPVER L"2.19.0"
 #define IDI_APP 100
 #define MAXE 300
 #define NSEC 5
@@ -5411,9 +5411,304 @@ static LRESULT CALLBACK CtlProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+/* ---------- OSD-текст из командной строки и справка ---------- */
+typedef struct { wchar_t text[2000], font[64]; int size, bold, bgA, opacity, outW, pos, margin, monitor, time, maxW, pad; COLORREF fg, bg, out; } OsdOpts;
+static void OsdDefaults(OsdOpts *o) {
+    memset(o, 0, sizeof *o);
+    cp(o->font, 64, L"Segoe UI");
+    o->size = 48; o->bold = 1; o->bgA = 80; o->opacity = 100; o->outW = 0; o->pos = 4; o->margin = 40;
+    o->monitor = -1; o->time = 3000; o->maxW = 60; o->pad = 24;
+    o->fg = RGB(255, 255, 255); o->bg = RGB(0x20, 0x20, 0x20); o->out = RGB(0, 0, 0);
+}
+static const wchar_t *const g_helpText =
+    L"CornerBtn: кнопка в углу экрана и быстрые меню (Windows 10)\r\n"
+    L"\r\n"
+    L"ЗАПУСК\r\n"
+    L"  CornerBtn.exe                          обычный запуск (кнопка, значок в трее, меню)\r\n"
+    L"  CornerBtn.exe /osd \"Текст\" [параметры]  показать экранный текст (OSD) и завершиться;\r\n"
+    L"                                         кнопка и значок в трее при этом не создаются\r\n"
+    L"  CornerBtn.exe /help                    эта справка\r\n"
+    L"\r\n"
+    L"ФОРМАТ АРГУМЕНТОВ\r\n"
+    L"  Аргументы начинаются с \"/\" или с \"--\" (равнозначно): /size 48 и --size 48.\r\n"
+    L"  Допустима запись /size=48. Значения с пробелами берите в кавычки.\r\n"
+    L"  Текст можно задать так: /osd \"Текст\"  или  /text \"Текст\"  или просто аргументом без \"/\".\r\n"
+    L"  В тексте последовательность \\n означает перенос строки; длинные строки переносятся автоматически.\r\n"
+    L"  Не указанные параметры берутся по умолчанию (значения ниже).\r\n"
+    L"\r\n"
+    L"ПАРАМЕТРЫ OSD\r\n"
+    L"  /osd [текст]        включить режим OSD (можно сразу с текстом)\r\n"
+    L"  /text <текст>       текст (если не задан в /osd)\r\n"
+    L"  /font <имя>         шрифт                                   [Segoe UI]\r\n"
+    L"  /size <px>          размер шрифта в пикселях, 8..400        [48]\r\n"
+    L"  /bold [0|1]         жирный; /bold без значения = 1          [1]\r\n"
+    L"  /color <RRGGBB>     цвет текста                             [FFFFFF]\r\n"
+    L"  /bg <RRGGBB>        цвет фона под текстом                   [202020]\r\n"
+    L"  /bgopacity <0-100>  непрозрачность фона, %; 0 — без фона    [80]\r\n"
+    L"  /opacity <0-100>    общая непрозрачность, %                 [100]\r\n"
+    L"  /outline <RRGGBB>   цвет обводки текста (включает обводку)  [000000]\r\n"
+    L"  /outlinew <px>      толщина обводки, 0..20                  [0; с /outline — 2]\r\n"
+    L"  /pos <место>        положение: center, top, bottom, left, right, topleft,\r\n"
+    L"                      topright, bottomleft, bottomright       [center]\r\n"
+    L"  /margin <px>        отступ от края экрана                   [40]\r\n"
+    L"  /padding <px>       поля между текстом и краем окна         [24]\r\n"
+    L"  /maxwidth <10-100>  максимальная ширина окна, % экрана      [60]\r\n"
+    L"  /monitor <N>        номер монитора (1, 2, ...); 0 — где курсор; по умолчанию основной\r\n"
+    L"  /time <мс>          сколько показывать, 200..600000         [3000]\r\n"
+    L"  /help, /h, /?, --help   справка\r\n"
+    L"\r\n"
+    L"ПРИМЕРЫ\r\n"
+    L"  CornerBtn.exe /osd \"Готово\"\r\n"
+    L"  CornerBtn.exe --osd \"Левый стол\" --size 72 --color FFD400 --pos topright --time 1500\r\n"
+    L"  CornerBtn.exe /osd \"Первая строка\\nВторая строка\" /bg 000000 /bgopacity 60 /outline 000000\r\n"
+    L"\r\n"
+    L"СПРАВКА В ФАЙЛ\r\n"
+    L"  CornerBtn.exe --help >> HELP.txt\r\n"
+    L"  (программа с графическим интерфейсом: в окне cmd вывод в консоль может появиться\r\n"
+    L"   после возврата приглашения; для ожидания используйте: start /wait CornerBtn.exe /help)\r\n";
+static void CliPrint(const wchar_t *text) { /* в консоль родителя или в перенаправленный вывод (>> файл) */
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode;
+    if (!h || h == INVALID_HANDLE_VALUE) {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        h = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return;
+    }
+    if (GetConsoleMode(h, &mode)) { DWORD w; WriteConsoleW(h, text, (DWORD)wcslen(text), &w, NULL); }
+    else { /* файл или канал: пишем в UTF-8 */
+        int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+        char *buf = (char *)malloc((size_t)n + 1);
+        if (buf) { WideCharToMultiByte(CP_UTF8, 0, text, -1, buf, n, NULL, NULL); DWORD w; WriteFile(h, buf, (DWORD)(n > 0 ? n - 1 : 0), &w, NULL); free(buf); }
+    }
+}
+static int CliOpt(const wchar_t *a, wchar_t *name, int n, const wchar_t **val) { /* 1 — аргумент-параметр (/имя, --имя, имя=значение) */
+    const wchar_t *p;
+    *val = NULL;
+    if (a[0] == L'/' && a[1]) p = a + 1;
+    else if (a[0] == L'-' && a[1] == L'-' && a[2]) p = a + 2;
+    else if (a[0] == L'-' && a[1] && !iswdigit(a[1])) p = a + 1;
+    else return 0;
+    int i = 0;
+    while (p[i] && p[i] != L'=' && i < n - 1) { name[i] = (wchar_t)towlower(p[i]); i++; }
+    name[i] = 0;
+    if (p[i] == L'=') *val = p + i + 1;
+    return 1;
+}
+static int CliPos(const wchar_t *v) {
+    wchar_t t[40];
+    int k = 0;
+    for (int i = 0; v[i] && k < 39; i++) if (v[i] != L'-' && v[i] != L'_' && v[i] != L' ') t[k++] = (wchar_t)towlower(v[i]);
+    t[k] = 0;
+    static const wchar_t *const nm[9] = { L"topleft", L"top", L"topright", L"left", L"center", L"right", L"bottomleft", L"bottom", L"bottomright" };
+    for (int i = 0; i < 9; i++) if (!wcscmp(t, nm[i])) return i;
+    if (!wcscmp(t, L"centre") || !wcscmp(t, L"middle")) return 4;
+    return -1;
+}
+typedef struct { HMONITOR m[16]; int n; } OsdMons;
+static BOOL CALLBACK OsdMonEnum(HMONITOR h, HDC dc, LPRECT r, LPARAM l) {
+    (void)dc; (void)r;
+    OsdMons *ms = (OsdMons *)l;
+    if (ms->n < 16) ms->m[ms->n++] = h;
+    return TRUE;
+}
+static const float g_ovC[16] = { 1.00f, 0.92f, 0.71f, 0.38f, 0.00f, -0.38f, -0.71f, -0.92f, -1.00f, -0.92f, -0.71f, -0.38f, 0.00f, 0.38f, 0.71f, 0.92f };
+static const float g_ovS[16] = { 0.00f, 0.38f, 0.71f, 0.92f, 1.00f, 0.92f, 0.71f, 0.38f, 0.00f, -0.38f, -0.71f, -0.92f, -1.00f, -0.92f, -0.71f, -0.38f };
+static void OsdScene(HDC dc, const OsdOpts *o, HFONT f, RECT tr) { /* текст с обводкой на уже залитом фоне */
+    HFONT of = (HFONT)SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT);
+    UINT fl = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_NOCLIP;
+    if (o->outW > 0) {
+        SetTextColor(dc, o->out);
+        for (int r = 1; r <= o->outW; r++)
+            for (int k = 0; k < 16; k++) {
+                RECT q = tr;
+                OffsetRect(&q, (int)(g_ovC[k] * (float)r + (g_ovC[k] >= 0 ? 0.5f : -0.5f)), (int)(g_ovS[k] * (float)r + (g_ovS[k] >= 0 ? 0.5f : -0.5f)));
+                DrawTextW(dc, o->text, -1, &q, fl);
+            }
+    }
+    SetTextColor(dc, o->fg);
+    DrawTextW(dc, o->text, -1, &tr, fl);
+    SelectObject(dc, of);
+}
+static LRESULT CALLBACK OsdProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_TIMER) { PostQuitMessage(0); return 0; }
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+static int OsdShow(const OsdOpts *o) {
+    HDC sdc = GetDC(NULL);
+    HFONT f = CreateFontW(-o->size, 0, 0, 0, o->bold ? FW_BOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, o->font);
+    /* монитор */
+    OsdMons ms;
+    ms.n = 0;
+    EnumDisplayMonitors(NULL, NULL, OsdMonEnum, (LPARAM)&ms);
+    HMONITOR mon;
+    if (o->monitor >= 1 && o->monitor <= ms.n) mon = ms.m[o->monitor - 1];
+    else if (o->monitor == 0) { POINT p; GetCursorPos(&p); mon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST); }
+    else { POINT z = { 0, 0 }; mon = MonitorFromPoint(z, MONITOR_DEFAULTTOPRIMARY); }
+    MONITORINFO mi;
+    mi.cbSize = sizeof mi;
+    GetMonitorInfoW(mon, &mi);
+    RECT mr = mi.rcMonitor;
+    /* размер: перенос строк по максимальной ширине */
+    int off = o->pad + o->outW;
+    int maxW = (mr.right - mr.left) * o->maxW / 100 - 2 * off;
+    if (maxW < 60) maxW = 60;
+    HDC mdc = CreateCompatibleDC(sdc);
+    HFONT of0 = (HFONT)SelectObject(mdc, f);
+    RECT rc = { 0, 0, maxW, 0 };
+    DrawTextW(mdc, o->text, -1, &rc, DT_CALCRECT | DT_WORDBREAK | DT_CENTER | DT_NOPREFIX);
+    SelectObject(mdc, of0);
+    DeleteDC(mdc);
+    int tw = rc.right - rc.left, th = rc.bottom - rc.top;
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+    int W = tw + 2 * off, H = th + 2 * off;
+    /* два рисунка текста: на чёрном и на белом фоне — по ним находим прозрачность текста (с любой обводкой и сглаживанием) */
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    BYTE *bk = NULL, *bw = NULL;
+    HBITMAP dk = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&bk, NULL, 0);
+    HBITMAP dw = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&bw, NULL, 0);
+    if (!dk || !dw || !bk || !bw) { ReleaseDC(NULL, sdc); return 1; }
+    HDC dck = CreateCompatibleDC(sdc), dcw = CreateCompatibleDC(sdc);
+    HBITMAP ok = (HBITMAP)SelectObject(dck, dk), ow = (HBITMAP)SelectObject(dcw, dw);
+    memset(bk, 0, (size_t)W * H * 4);
+    memset(bw, 255, (size_t)W * H * 4);
+    RECT tr = { off, off, off + tw, off + th };
+    OsdScene(dck, o, f, tr);
+    OsdScene(dcw, o, f, tr);
+    GdiFlush();
+    float A = o->bgA / 100.0f, O = o->opacity / 100.0f;
+    float bR = (float)GetRValue(o->bg), bG = (float)GetGValue(o->bg), bB = (float)GetBValue(o->bg);
+    for (int i = 0; i < W * H; i++) {
+        BYTE *k = bk + i * 4, *wp = bw + i * 4;
+        float d = ((float)(wp[0] - k[0]) + (float)(wp[1] - k[1]) + (float)(wp[2] - k[2])) / (3.0f * 255.0f);
+        float at = 1.0f - d;
+        if (at < 0) at = 0;
+        if (at > 1) at = 1;
+        float pr = (float)k[2] + bR * A * (1 - at), pg = (float)k[1] + bG * A * (1 - at), pb = (float)k[0] + bB * A * (1 - at);
+        float al = (at + A * (1 - at)) * 255.0f;
+        pr *= O; pg *= O; pb *= O; al *= O;
+        if (pr > 255) pr = 255;
+        if (pg > 255) pg = 255;
+        if (pb > 255) pb = 255;
+        if (al > 255) al = 255;
+        k[0] = (BYTE)(pb + 0.5f); k[1] = (BYTE)(pg + 0.5f); k[2] = (BYTE)(pr + 0.5f); k[3] = (BYTE)(al + 0.5f);
+    }
+    /* окно */
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = OsdProc;
+    wc.hInstance = g_hinst;
+    wc.lpszClassName = L"CBOsd";
+    RegisterClassExW(&wc);
+    int col = o->pos % 3, row = o->pos / 3;
+    int x = col == 0 ? mr.left + o->margin : (col == 1 ? (mr.left + mr.right - W) / 2 : mr.right - W - o->margin);
+    int y = row == 0 ? mr.top + o->margin : (row == 1 ? (mr.top + mr.bottom - H) / 2 : mr.bottom - H - o->margin);
+    HWND hw = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, L"CBOsd", L"", WS_POPUP, x, y, W, H, NULL, NULL, g_hinst, NULL);
+    if (!hw) return 1;
+    POINT pd = { x, y }, ps = { 0, 0 };
+    SIZE sz = { W, H };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    SetWindowPos(hw, HWND_TOPMOST, x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateLayeredWindow(hw, sdc, &pd, &sz, dck, &ps, 0, &bf, ULW_ALPHA);
+    SetTimer(hw, 1, (UINT)o->time, NULL);
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    DestroyWindow(hw);
+    SelectObject(dck, ok);
+    SelectObject(dcw, ow);
+    DeleteObject(dk);
+    DeleteObject(dw);
+    DeleteDC(dck);
+    DeleteDC(dcw);
+    DeleteObject(f);
+    ReleaseDC(NULL, sdc);
+    return 0;
+}
+static int CliMain(void) { /* -1 — обычный запуск; иначе код завершения (справка / OSD) */
+    int argc = 0;
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv || argc < 2) return -1;
+    { /* обычный запуск (в том числе с чужими аргументами) не трогаем: режим включается только /osd или /help */
+        int any = 0;
+        for (int i = 1; i < argc; i++) {
+            wchar_t n0[40];
+            const wchar_t *v0;
+            if (CliOpt(argv[i], n0, 40, &v0) && (!wcscmp(n0, L"osd") || !wcscmp(n0, L"help") || !wcscmp(n0, L"h") || !wcscmp(n0, L"?"))) any = 1;
+        }
+        if (!any) { LocalFree(argv); return -1; }
+    }
+    OsdOpts o;
+    OsdDefaults(&o);
+    int osd = 0, help = 0, outSet = 0, outWSet = 0;
+    wchar_t err[300] = L"";
+    for (int i = 1; i < argc && !err[0]; i++) {
+        wchar_t nm[40];
+        const wchar_t *val = NULL;
+        if (!CliOpt(argv[i], nm, 40, &val)) { /* текст без имени параметра */
+            if (o.text[0]) wcsncat(o.text, L" ", 1999 - wcslen(o.text));
+            wcsncat(o.text, argv[i], 1999 - wcslen(o.text));
+            continue;
+        }
+        if (!wcscmp(nm, L"help") || !wcscmp(nm, L"h") || !wcscmp(nm, L"?")) { help = 1; continue; }
+        if (!wcscmp(nm, L"osd")) {
+            osd = 1;
+            CliOpt(argv[i], nm, 40, &val);
+            if (!val && i + 1 < argc) { wchar_t n2[40]; const wchar_t *v2; if (!CliOpt(argv[i + 1], n2, 40, &v2)) val = argv[++i]; }
+            if (val && val[0]) { if (o.text[0]) wcsncat(o.text, L" ", 1999 - wcslen(o.text)); wcsncat(o.text, val, 1999 - wcslen(o.text)); }
+            continue;
+        }
+        if (!wcscmp(nm, L"bold")) { /* необязательное значение */
+            o.bold = 1;
+            if (val) o.bold = !(val[0] == L'0' || !_wcsicmp(val, L"false") || !_wcsicmp(val, L"no"));
+            else if (i + 1 < argc && (!wcscmp(argv[i + 1], L"0") || !wcscmp(argv[i + 1], L"1"))) o.bold = argv[++i][0] == L'1';
+            continue;
+        }
+        static const wchar_t *const withVal[] = { L"text", L"font", L"size", L"color", L"bg", L"bgopacity", L"opacity", L"outline", L"outlinew", L"pos", L"margin", L"padding", L"maxwidth", L"monitor", L"time" };
+        int known = 0;
+        for (int k = 0; k < 15; k++) if (!wcscmp(nm, withVal[k])) known = 1;
+        if (!known) { _snwprintf(err, 300, L"Неизвестный параметр: %ls", argv[i]); break; }
+        if (!val) { if (i + 1 < argc) val = argv[++i]; else { _snwprintf(err, 300, L"Для параметра %ls не указано значение.", argv[i]); break; } }
+        if (!wcscmp(nm, L"text")) { if (o.text[0]) wcsncat(o.text, L" ", 1999 - wcslen(o.text)); wcsncat(o.text, val, 1999 - wcslen(o.text)); }
+        else if (!wcscmp(nm, L"font")) cp(o.font, 64, val);
+        else if (!wcscmp(nm, L"size")) o.size = Clamp(_wtoi(val), 8, 400);
+        else if (!wcscmp(nm, L"color")) o.fg = ParseColor(val, o.fg);
+        else if (!wcscmp(nm, L"bg")) o.bg = ParseColor(val, o.bg);
+        else if (!wcscmp(nm, L"bgopacity")) o.bgA = Clamp(_wtoi(val), 0, 100);
+        else if (!wcscmp(nm, L"opacity")) o.opacity = Clamp(_wtoi(val), 0, 100);
+        else if (!wcscmp(nm, L"outline")) { o.out = ParseColor(val, o.out); outSet = 1; }
+        else if (!wcscmp(nm, L"outlinew")) { o.outW = Clamp(_wtoi(val), 0, 20); outWSet = 1; }
+        else if (!wcscmp(nm, L"pos")) { int p = CliPos(val); if (p < 0) _snwprintf(err, 300, L"Неизвестное положение: %ls", val); else o.pos = p; }
+        else if (!wcscmp(nm, L"margin")) o.margin = Clamp(_wtoi(val), 0, 2000);
+        else if (!wcscmp(nm, L"padding")) o.pad = Clamp(_wtoi(val), 0, 500);
+        else if (!wcscmp(nm, L"maxwidth")) o.maxW = Clamp(_wtoi(val), 10, 100);
+        else if (!wcscmp(nm, L"monitor")) o.monitor = Clamp(_wtoi(val), 0, 16);
+        else if (!wcscmp(nm, L"time")) o.time = Clamp(_wtoi(val), 200, 600000);
+    }
+    if (outSet && !outWSet) o.outW = 2;
+    if (help) { CliPrint(g_helpText); LocalFree(argv); return 0; }
+    if (err[0]) { wchar_t m[400]; _snwprintf(m, 400, L"%ls\r\nСправка: CornerBtn.exe --help\r\n", err); m[399] = 0; CliPrint(m); LocalFree(argv); return 2; }
+    LocalFree(argv);
+    if (!osd) return -1;
+    if (!o.text[0]) { CliPrint(L"Не задан текст для OSD. Пример: CornerBtn.exe /osd \"Привет\"\r\nСправка: CornerBtn.exe --help\r\n"); return 2; }
+    for (wchar_t *p = o.text; *p; p++) { /* \n в тексте — перенос строки */
+        if (p[0] == L'\\' && p[1] == L'n') { p[0] = L'\r'; p[1] = L'\n'; p++; }
+    }
+    return OsdShow(&o);
+}
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, PWSTR cl, int ns) {
     (void)hp; (void)cl; (void)ns;
     g_hinst = hi;
+    { int rc = CliMain(); if (rc >= 0) return rc; } /* /osd и /help: отдельный режим без кнопки и трея */
     HANDLE mtx = CreateMutexW(NULL, FALSE, L"Local\\CornerBtn_SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     (void)mtx;
