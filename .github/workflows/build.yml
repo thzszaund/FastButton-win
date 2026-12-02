@@ -32,12 +32,21 @@ jobs:
 
       - name: Build CornerBtn.exe
         working-directory: src
+        shell: bash {0}
         run: |
-          x86_64-w64-mingw32-windres app.rc -O coff -o app.res.o
-          x86_64-w64-mingw32-gcc -municode -mwindows -O2 -Wall -Wextra \
-            -o ../CornerBtn.exe CornerBtn.c app.res.o -static \
-            -lcomctl32 -lcomdlg32 -lshell32 -lole32 -loleaut32 \
-            -ladvapi32 -luser32 -lgdi32 -ldwmapi -luuid -s
+          {
+            x86_64-w64-mingw32-windres app.rc -O coff -o app.res.o &&
+            x86_64-w64-mingw32-gcc -municode -mwindows -O2 -Wall -Wextra \
+              -o ../CornerBtn.exe CornerBtn.c app.res.o -static \
+              -lcomctl32 -lcomdlg32 -lshell32 -lole32 -loleaut32 \
+              -ladvapi32 -luser32 -lgdi32 -ldwmapi -luuid -s
+          } > ../build.log 2>&1
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            # ошибки сборки показываем как аннотации (видны в интерфейсе и через API)
+            head -n 30 ../build.log | cut -c1-300 | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
+            exit $rc
+          fi
 
       - name: Check result
         run: |
