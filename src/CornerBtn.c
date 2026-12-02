@@ -27,7 +27,7 @@
 #include <stdarg.h>
 
 #define APPNAME L"CornerBtn"
-#define APPVER L"2.19.0"
+#define APPVER L"2.20.0"
 #define IDI_APP 100
 #define MAXE 300
 #define NSEC 5
@@ -64,6 +64,7 @@ static COLORREF g_cust[16];
 static struct { int show, size, opacity, pos, dur, outw, bold, showName, capSize, capPos; COLORREF col, outc; wchar_t font[64]; } g_ov;
 static struct { int on, fallback, proxyMode, timeout; wchar_t proxy[260]; } g_fav; /* proxyMode: 0 напрямую, 1 только через прокси, 2 сначала напрямую, при неудаче через прокси */
 static int g_favDirty;
+static wchar_t g_hotkey[80]; /* горячая клавиша поиска, например Ctrl+Alt+F */
 static wchar_t g_deskNames[512]; /* свои названия столов через «;» */ /* оверлей с номером рабочего стола */
 
 static MonBtn *g_mb[MAXMON];
@@ -109,6 +110,7 @@ static const struct { const wchar_t *id, *label; } BI[] = {
     { L"@lock",     L"Заблокировать компьютер" },
     { L"@nextdesk", L"Следующий виртуальный рабочий стол (по кругу)" },
     { L"@toggleshow", L"Показать / скрыть кнопку в углу экрана" },
+    { L"@search", L"Поиск по меню…" },
     { L"@none",     L"Нет действия" },
 };
 #define NBI ((int)WSZ(BI))
@@ -432,6 +434,7 @@ static void LoadAll(void) {
     GetS(L"Button", L"Icon", L"", g_cfg.icon, MAX_PATH);
     g_cfg.content = Clamp(GetI(L"Button", L"Content", g_cfg.icon[0] ? 1 : 0), 0, 2);
     GetS(L"Bookmarks", L"DefaultBrowser", L"", g_cfg.bookBrowser, 520);
+    GetS(L"Search", L"Hotkey", L"", g_hotkey, 80);
     g_fav.on = GetI(L"FavIcons", L"Auto", 1) ? 1 : 0;
     g_fav.fallback = GetI(L"FavIcons", L"Fallback", 0) ? 1 : 0;
     g_fav.proxyMode = Clamp(GetI(L"FavIcons", L"ProxyMode", 2), 0, 2);
@@ -541,6 +544,7 @@ static void SaveCfg(void) {
     PutI(L"Options", L"MenuMiddleClick", g_cfg.midItem);
     PutI(L"Button", L"Content", g_cfg.content);
     PutS(L"Bookmarks", L"DefaultBrowser", g_cfg.bookBrowser);
+    PutS(L"Search", L"Hotkey", g_hotkey);
     PutI(L"FavIcons", L"Auto", g_fav.on);
     PutI(L"FavIcons", L"Fallback", g_fav.fallback);
     PutI(L"FavIcons", L"ProxyMode", g_fav.proxyMode);
@@ -854,6 +858,22 @@ static int DeskIdxByWindows(const BYTE *ids, int n) { /* текущий стол
     for (int i = 0; i < g_dv.n; i++) if (g_dv.votes[i] > mx) { mx = g_dv.votes[i]; best = i; }
     return best;
 }
+static int ReadCurDeskSession(GUID *g) { /* только запись этой сессии: она появляется после первого переключения стола */
+    DWORD sid = 0;
+    wchar_t path[260];
+    ProcessIdToSessionId(GetCurrentProcessId(), &sid);
+    _snwprintf(path, 260, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo\\%lu\\VirtualDesktops", (unsigned long)sid);
+    path[259] = 0;
+    HKEY k;
+    int ok = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        BYTE b[16];
+        DWORD sz = 16;
+        if (RegQueryValueExW(k, L"CurrentVirtualDesktop", NULL, NULL, b, &sz) == ERROR_SUCCESS && sz == 16) { memcpy(g, b, 16); ok = 1; }
+        RegCloseKey(k);
+    }
+    return ok;
+}
 static int DeskInfo(int *idx) { /* число столов и индекс текущего (из реестра); idx=-1 если не определён */
     BYTE ids[16 * 64];
     int n = 0;
@@ -874,12 +894,10 @@ static int DeskInfo(int *idx) { /* число столов и индекс те�
     }
     if (n < 1) return 0;
     GUID cur;
-    if (ReadCurDesk(&cur))
+    if (ReadCurDeskSession(&cur)) {
         for (int i = 0; i < n; i++) if (!memcmp(ids + i * 16, &cur, 16)) { *idx = i; break; }
-    if (*idx < 0) { /* в реестре текущего стола нет: один стол — это он, иначе определяем по окнам */
-        if (n == 1) *idx = 0;
-        else { int w = DeskIdxByWindows(ids, n); if (w >= 0) *idx = w; }
-    }
+        if (*idx < 0) { int w = DeskIdxByWindows(ids, n); if (w >= 0) *idx = w; } /* записанного стола нет в списке — смотрим по окнам */
+    } else *idx = 0; /* в этой сессии стол ещё не переключали, а сессия всегда начинается с первого стола */
     return n;
 }
 static LRESULT CALLBACK OvProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -1299,6 +1317,7 @@ static void PinToggle(HWND w) {
 
 /* ---------- действия ---------- */
 static void ToggleShow(void);
+static void ShowSearch(void);
 static int g_runHide; /* 1 = запускать программу/скрипт без окна */
 static void RunSpec(const wchar_t *a, const wchar_t *args, MonBtn *b) {
     if (!a || !*a) return;
@@ -1312,6 +1331,7 @@ static void RunSpec(const wchar_t *a, const wchar_t *args, MonBtn *b) {
         else if (!wcscmp(a, L"@lock")) LockWorkStation();
         else if (!wcscmp(a, L"@nextdesk")) DeskNext(b);
         else if (!wcscmp(a, L"@toggleshow")) ToggleShow();
+        else if (!wcscmp(a, L"@search")) ShowSearch();
         return;
     }
     wchar_t ex[1100], ea[1100];
@@ -4635,7 +4655,291 @@ static void ShowSettings(void) {
 }
 
 /* ---------- главное меню (кнопка и трей одинаковые) ---------- */
-enum { ID_TOGGLE = 100, ID_PIN, ID_CP1, ID_CP2, ID_CP3, ID_CP4, ID_CP5, ID_SETTINGS, ID_EXIT };
+enum { ID_TOGGLE = 100, ID_PIN, ID_CP1, ID_CP2, ID_CP3, ID_CP4, ID_CP5, ID_SETTINGS, ID_EXIT, ID_SEARCH };
+/* ---------- поиск по меню: окно с вводом, результаты по мере набора, разделение по разделам ---------- */
+typedef struct { int sec, idx, score; wchar_t cat[200]; } SrRes;
+static SrRes *g_sr;
+static int g_srN, g_srRowH, g_srHdrH;
+static HWND g_srWnd, g_srEdit, g_srList;
+static WNDPROC g_srEditOld;
+static HFONT g_srF, g_srFB, g_srFS;
+typedef BOOL (WINAPI *PFN_AlphaBlend)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION);
+static PFN_AlphaBlend g_alphaBlend;
+static void SrLower(const wchar_t *in, wchar_t *out, int n) {
+    int i = 0;
+    for (; in[i] && i < n - 1; i++) out[i] = (wchar_t)towlower(in[i]);
+    out[i] = 0;
+}
+static void SrBuild(void) { /* пересчитать результаты под введённый запрос */
+    wchar_t q[300], words[8][100];
+    int nw = 0;
+    GetWindowTextW(g_srEdit, q, 300);
+    wchar_t ql[300];
+    SrLower(q, ql, 300);
+    for (wchar_t *p = ql; *p && nw < 8; ) {
+        while (*p == L' ') p++;
+        if (!*p) break;
+        int k = 0;
+        while (p[k] && p[k] != L' ' && k < 99) { words[nw][k] = p[k]; k++; }
+        words[nw][k] = 0;
+        p += k;
+        while (*p && *p != L' ') p++;
+        nw++;
+    }
+    int total = 0;
+    for (int s = 0; s < NSEC; s++) total += g_cnt[s];
+    free(g_sr);
+    g_sr = (SrRes *)calloc((size_t)total + 1, sizeof(SrRes));
+    g_srN = 0;
+    if (!g_sr) return;
+    for (int s = 0; s < NSEC; s++) {
+        wchar_t catName[16][128];
+        for (int pass = 0; pass < 3; pass++) {
+            memset(catName, 0, sizeof catName); /* путь категорий считаем заново в каждом проходе */
+            for (int i = 0; i < g_cnt[s]; i++) {
+                const Entry *e = &g_ent[s][i];
+                int d = e->depth < 0 ? 0 : (e->depth > 15 ? 15 : e->depth);
+                if (e->type == 1) { cp(catName[d], 128, e->name); for (int k = d + 1; k < 16; k++) catName[k][0] = 0; continue; }
+                if (e->type != 0) continue;
+                wchar_t cat[200] = L"";
+                for (int k = 0; k < d; k++) {
+                    if (!catName[k][0]) continue;
+                    if (cat[0]) wcsncat(cat, L" › ", 199 - wcslen(cat));
+                    wcsncat(cat, catName[k], 199 - wcslen(cat));
+                }
+                wchar_t nl[160], hay[1300];
+                SrLower(e->name, nl, 160);
+                _snwprintf(hay, 1300, L"%ls %ls %ls %ls", e->name, e->note, e->action, cat);
+                hay[1299] = 0;
+                SrLower(hay, hay, 1300);
+                int ok = 1, sc = 2;
+                for (int w = 0; w < nw && ok; w++) if (!wcsstr(hay, words[w])) ok = 0;
+                if (!ok) continue;
+                if (nw) { if (!wcsncmp(nl, words[0], wcslen(words[0]))) sc = 0; else if (wcsstr(nl, words[0])) sc = 1; } else sc = 0;
+                if (sc != pass) continue; /* сначала совпадения с начала названия, затем внутри названия, затем по остальным полям */
+                g_sr[g_srN].sec = s;
+                g_sr[g_srN].idx = i;
+                g_sr[g_srN].score = sc;
+                cp(g_sr[g_srN].cat, 200, cat);
+                g_srN++;
+            }
+        }
+    }
+}
+static void SrLayout(void) { /* высота окна по числу результатов */
+    RECT wr;
+    int h = 0;
+    LRESULT n = SendMessageW(g_srList, LB_GETCOUNT, 0, 0);
+    for (int i = 0; i < n; i++) h += (LONG_PTR)SendMessageW(g_srList, LB_GETITEMDATA, (WPARAM)i, 0) < 0 ? g_srHdrH : g_srRowH;
+    POINT pt;
+    GetCursorPos(&pt);
+    MONITORINFO mi;
+    mi.cbSize = sizeof mi;
+    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
+    int maxH = (mi.rcWork.bottom - mi.rcWork.top) * 70 / 100 - S(56);
+    if (h > maxH) h = maxH;
+    if (h < S(40)) h = S(40);
+    GetWindowRect(g_srWnd, &wr);
+    int W = wr.right - wr.left, editH = S(36);
+    SetWindowPos(g_srEdit, NULL, S(8), S(8), W - S(18), editH - S(10), SWP_NOZORDER);
+    SetWindowPos(g_srList, NULL, 0, editH, W - 2, h, SWP_NOZORDER);
+    SetWindowPos(g_srWnd, NULL, wr.left, wr.top, W, editH + h + 2, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void SrFill(void) {
+    SrBuild();
+    SendMessageW(g_srList, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g_srList, LB_RESETCONTENT, 0, 0);
+    for (int s = 0; s < NSEC; s++) {
+        int has = 0;
+        for (int i = 0; i < g_srN; i++) if (g_sr[i].sec == s) has++;
+        if (!has) continue;
+        SendMessageW(g_srList, LB_ADDSTRING, 0, (LPARAM)(-(s + 1)));
+        for (int i = 0; i < g_srN; i++) if (g_sr[i].sec == s) SendMessageW(g_srList, LB_ADDSTRING, 0, (LPARAM)i);
+    }
+    LRESULT n = SendMessageW(g_srList, LB_GETCOUNT, 0, 0);
+    for (int i = 0; i < n; i++) if ((LONG_PTR)SendMessageW(g_srList, LB_GETITEMDATA, (WPARAM)i, 0) >= 0) { SendMessageW(g_srList, LB_SETCURSEL, (WPARAM)i, 0); break; }
+    SendMessageW(g_srList, WM_SETREDRAW, TRUE, 0);
+    SrLayout();
+    InvalidateRect(g_srList, NULL, TRUE);
+}
+static void SrMove(int d) { /* перейти к следующему результату (заголовки пропускаем) */
+    int n = (int)SendMessageW(g_srList, LB_GETCOUNT, 0, 0), cur = (int)SendMessageW(g_srList, LB_GETCURSEL, 0, 0);
+    int i = cur;
+    for (int k = 0; k < n; k++) {
+        i += d;
+        if (i < 0 || i >= n) return;
+        if ((LONG_PTR)SendMessageW(g_srList, LB_GETITEMDATA, (WPARAM)i, 0) >= 0) { SendMessageW(g_srList, LB_SETCURSEL, (WPARAM)i, 0); return; }
+    }
+}
+static int SrCurRes(void) {
+    int cur = (int)SendMessageW(g_srList, LB_GETCURSEL, 0, 0);
+    if (cur < 0) return -1;
+    LONG_PTR v = (LONG_PTR)SendMessageW(g_srList, LB_GETITEMDATA, (WPARAM)cur, 0);
+    return v >= 0 && v < g_srN ? (int)v : -1;
+}
+static void SrRun(int r) {
+    if (r < 0 || r >= g_srN) return;
+    int sec = g_sr[r].sec, idx = g_sr[r].idx;
+    DestroyWindow(g_srWnd);
+    if (idx < g_cnt[sec]) RunEntry(sec, idx, NULL);
+}
+static LRESULT CALLBACK SrEditProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_KEYDOWN) {
+        if (w == VK_DOWN) { SrMove(1); return 0; }
+        if (w == VK_UP) { SrMove(-1); return 0; }
+        if (w == VK_NEXT) { for (int i = 0; i < 8; i++) SrMove(1); return 0; }
+        if (w == VK_PRIOR) { for (int i = 0; i < 8; i++) SrMove(-1); return 0; }
+        if (w == VK_RETURN) { SrRun(SrCurRes()); return 0; }
+        if (w == VK_ESCAPE) { DestroyWindow(g_srWnd); return 0; }
+    }
+    if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE)) return 0;
+    return CallWindowProcW(g_srEditOld, h, m, w, l);
+}
+static void SrDrawItem(const DRAWITEMSTRUCT *di) {
+    HDC dc = di->hDC;
+    RECT rc = di->rcItem;
+    LONG_PTR v = (LONG_PTR)di->itemData;
+    static const wchar_t *const titles[NSEC] = { L"Программы", L"Скрипты и команды", L"Папки", L"Файлы", L"Закладки" };
+    if (v < 0) { /* заголовок раздела */
+        int s = (int)(-v - 1), cnt = 0;
+        for (int i = 0; i < g_srN; i++) if (g_sr[i].sec == s) cnt++;
+        FillRect(dc, &rc, GetSysColorBrush(COLOR_BTNFACE));
+        wchar_t t[120];
+        _snwprintf(t, 120, L"%ls  (%d)", titles[s], cnt);
+        t[119] = 0;
+        HFONT of = (HFONT)SelectObject(dc, g_srFB);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+        RECT tr = { rc.left + S(10), rc.top, rc.right - S(6), rc.bottom };
+        DrawTextW(dc, t, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, of);
+        return;
+    }
+    if (v >= g_srN) return;
+    const SrRes *r = &g_sr[v];
+    const Entry *e = &g_ent[r->sec][r->idx];
+    int sel = (di->itemState & ODS_SELECTED) != 0;
+    FillRect(dc, &rc, GetSysColorBrush(sel ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+    HBITMAP bm = EntryBmp(e, r->sec);
+    if (bm) {
+        if (!g_alphaBlend) { HMODULE m = LoadLibraryW(L"msimg32.dll"); if (m) g_alphaBlend = (PFN_AlphaBlend)(void *)GetProcAddress(m, "AlphaBlend"); }
+        BITMAP bmi;
+        GetObject(bm, sizeof bmi, &bmi);
+        HDC mdc = CreateCompatibleDC(dc);
+        HBITMAP ob = (HBITMAP)SelectObject(mdc, bm);
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        int iy = rc.top + (rc.bottom - rc.top - bmi.bmHeight) / 2;
+        if (g_alphaBlend && bmi.bmBitsPixel == 32) g_alphaBlend(dc, rc.left + S(14), iy, bmi.bmWidth, bmi.bmHeight, mdc, 0, 0, bmi.bmWidth, bmi.bmHeight, bf);
+        else BitBlt(dc, rc.left + S(14), iy, bmi.bmWidth, bmi.bmHeight, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, ob);
+        DeleteDC(mdc);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    int x = rc.left + S(40), half = (rc.bottom - rc.top) / 2;
+    HFONT of = (HFONT)SelectObject(dc, g_srF);
+    SetTextColor(dc, GetSysColor(sel ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
+    RECT t1 = { x, rc.top + S(3), rc.right - S(8), rc.top + half };
+    DrawTextW(dc, e->name, -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, g_srFS);
+    SetTextColor(dc, sel ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetSysColor(COLOR_GRAYTEXT));
+    wchar_t sub[700];
+    if (r->cat[0]) _snwprintf(sub, 700, L"%ls   •   %ls", r->cat, e->action); else cp(sub, 700, e->action);
+    sub[699] = 0;
+    RECT t2 = { x, rc.top + half, rc.right - S(8), rc.bottom - S(3) };
+    DrawTextW(dc, sub, -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, of);
+}
+static LRESULT CALLBACK SrProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_CREATE: {
+        NONCLIENTMETRICSW ncm;
+        memset(&ncm, 0, sizeof ncm);
+        ncm.cbSize = sizeof ncm;
+        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
+        LOGFONTW lf = ncm.lfMenuFont;
+        lf.lfHeight = lf.lfHeight * 12 / 10;
+        g_srF = CreateFontIndirectW(&lf);
+        lf.lfWeight = FW_BOLD;
+        g_srFB = CreateFontIndirectW(&lf);
+        lf = ncm.lfMenuFont;
+        lf.lfHeight = lf.lfHeight * 9 / 10;
+        g_srFS = CreateFontIndirectW(&lf);
+        HDC dc = GetDC(h);
+        TEXTMETRICW t1, t2, t3;
+        HFONT of = (HFONT)SelectObject(dc, g_srF); GetTextMetricsW(dc, &t1);
+        SelectObject(dc, g_srFS); GetTextMetricsW(dc, &t2);
+        SelectObject(dc, g_srFB); GetTextMetricsW(dc, &t3);
+        SelectObject(dc, of);
+        ReleaseDC(h, dc);
+        g_srRowH = t1.tmHeight + t2.tmHeight + S(12);
+        g_srHdrH = t3.tmHeight + S(8);
+        g_srEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, h, (HMENU)(INT_PTR)901, g_hinst, NULL);
+        g_srList = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_OWNERDRAWVARIABLE | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 0, 0, 10, 10, h, (HMENU)(INT_PTR)902, g_hinst, NULL);
+        SendMessageW(g_srEdit, WM_SETFONT, (WPARAM)g_srF, TRUE);
+        SendMessageW(g_srEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Поиск по меню: название, путь, адрес, категория…");
+        g_srEditOld = (WNDPROC)SetWindowLongPtrW(g_srEdit, GWLP_WNDPROC, (LONG_PTR)SrEditProc);
+        return 0;
+    }
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT *mi = (MEASUREITEMSTRUCT *)l;
+        if (mi->CtlID == 902) { mi->itemHeight = (LONG_PTR)mi->itemData < 0 ? (UINT)g_srHdrH : (UINT)g_srRowH; return TRUE; }
+        break;
+    }
+    case WM_DRAWITEM:
+        if (((DRAWITEMSTRUCT *)l)->CtlID == 902) { SrDrawItem((DRAWITEMSTRUCT *)l); return TRUE; }
+        break;
+    case WM_COMMAND:
+        if (LOWORD(w) == 901 && HIWORD(w) == EN_CHANGE) { SrFill(); return 0; }
+        if (LOWORD(w) == 902 && HIWORD(w) == LBN_SELCHANGE) { SrRun(SrCurRes()); return 0; } /* клик по результату запускает его */
+        break;
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE) DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        DeleteObject(g_srF); DeleteObject(g_srFB); DeleteObject(g_srFS);
+        g_srF = g_srFB = g_srFS = NULL;
+        free(g_sr);
+        g_sr = NULL;
+        g_srN = 0;
+        g_srWnd = g_srEdit = g_srList = NULL;
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void ShowSearch(void) {
+    if (g_srWnd) { SetForegroundWindow(g_srWnd); SetFocus(g_srEdit); return; }
+    POINT pt;
+    GetCursorPos(&pt);
+    MONITORINFO mi;
+    mi.cbSize = sizeof mi;
+    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
+    int W = S(680), mw = mi.rcWork.right - mi.rcWork.left;
+    if (W > mw - 20) W = mw - 20;
+    int x = (mi.rcWork.left + mi.rcWork.right - W) / 2, y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 8;
+    g_srWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"CBSearch", L"Поиск по меню", WS_POPUP | WS_BORDER | WS_CLIPCHILDREN, x, y, W, S(200), NULL, NULL, g_hinst, NULL);
+    if (!g_srWnd) return;
+    SrFill();
+    ShowWindow(g_srWnd, SW_SHOW);
+    SetForegroundWindow(g_srWnd);
+    SetFocus(g_srEdit);
+}
+static void ParseHotkey(const wchar_t *s, UINT *mods, UINT *vk) { /* "Ctrl+Alt+F", "Win+Space", "Ctrl+F2" */
+    wchar_t t[80];
+    *mods = 0;
+    *vk = 0;
+    cp(t, 80, s);
+    _wcsupr(t);
+    for (wchar_t *tok = wcstok(t, L"+ "); tok; tok = wcstok(NULL, L"+ ")) {
+        if (!wcscmp(tok, L"CTRL") || !wcscmp(tok, L"CONTROL")) *mods |= MOD_CONTROL;
+        else if (!wcscmp(tok, L"ALT")) *mods |= MOD_ALT;
+        else if (!wcscmp(tok, L"SHIFT")) *mods |= MOD_SHIFT;
+        else if (!wcscmp(tok, L"WIN")) *mods |= MOD_WIN;
+        else if (!wcscmp(tok, L"SPACE")) *vk = VK_SPACE;
+        else if (tok[0] == L'F' && tok[1] >= L'1' && tok[1] <= L'9') *vk = (UINT)(VK_F1 + _wtoi(tok + 1) - 1);
+        else if (wcslen(tok) == 1) *vk = (UINT)tok[0];
+    }
+}
+
 static HWND g_lastActive; /* последнее активное окно (не наше и не оболочка) */
 
 static int BuildSub(HMENU m, int *i, int depth) {
@@ -4674,6 +4978,8 @@ static HMENU BuildMainMenu(void) {
     if (g_favDirty) { FlushIconCache(); g_favDirty = 0; }
     static const wchar_t *const titles[NSEC] = { L"Программы", L"Скрипты и команды", L"Папки", L"Файлы", L"Закладки" };
     HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_SEARCH, L"Поиск…");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     for (int s = 0; s < NSEC; s++) AppendMenuW(m, MF_POPUP | MF_STRING, (UINT_PTR)BuildSection(s), titles[s]);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (g_cfg.show ? MF_CHECKED : 0), ID_TOGGLE, ShowLabel());
@@ -4707,6 +5013,7 @@ static void HandleCmd(int cmd, MonBtn *b) {
     case ID_TOGGLE: ToggleShow(); break;
     case ID_PIN: PinToggle(g_prevFg); break;
     case ID_CP1: case ID_CP2: case ID_CP3: case ID_CP4: case ID_CP5: CopyInfo(cmd - ID_CP1 + 1); break;
+    case ID_SEARCH: ShowSearch(); break;
     case ID_SETTINGS: ShowSettings(); break;
     case ID_EXIT: DestroyWindow(g_ctl); break;
     }
@@ -5394,6 +5701,7 @@ static LRESULT CALLBACK CtlProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_MENUSELECT: OnMenuSelect(w, l); return 0;
     case WM_MENURBUTTONUP: OnMenuRButtonUp((int)w, (HMENU)l); return 0;
+    case WM_HOTKEY: if (w == 77) ShowSearch(); return 0;
     case WM_FAVDONE: if (g_inMenu) g_favDirty = 1; else FlushIconCache(); return 0; /* значок сайта скачан: обновим значки пунктов */
     case WM_APP + 5: ShowSettings(); return 0;
     case WM_DISPLAYCHANGE: SetTimer(h, 9, 700, NULL); return 0;
@@ -5757,6 +6065,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, PWSTR cl, int ns) {
     wc.lpfnWndProc = TipProc;
     wc.lpszClassName = L"CBTrayTip";
     RegisterClassExW(&wc);
+    wc.lpfnWndProc = SrProc;
+    wc.lpszClassName = L"CBSearch";
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    RegisterClassExW(&wc);
+    wc.hbrBackground = NULL;
     wc.lpfnWndProc = CpProc;
     wc.lpszClassName = L"CBCtxPop";
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -5795,6 +6108,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, PWSTR cl, int ns) {
     if (g_debug) { DeleteFileW(g_log); LogStartup(); }
     if (fresh) SaveAll();
     RebuildBrowsers(1);
+    if (g_hotkey[0]) { UINT hm, hv; ParseHotkey(g_hotkey, &hm, &hv); if (hv && !RegisterHotKey(g_ctl, 77, hm | MOD_NOREPEAT, hv)) Log(L"поиск: не удалось зарегистрировать горячую клавишу %ls", g_hotkey); }
     DeskNumChanged();
     if (!TrayAdd() && !g_cfg.show) { /* без значка в трее скрытые кнопки не вернуть */
         g_cfg.show = 1;
