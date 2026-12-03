@@ -4929,7 +4929,13 @@ static void ParseHotkey(const wchar_t *s, UINT *mods, UINT *vk) { /* "Ctrl+Alt+F
     *vk = 0;
     cp(t, 80, s);
     _wcsupr(t);
-    for (wchar_t *tok = wcstok(t, L"+ "); tok; tok = wcstok(NULL, L"+ ")) {
+    wchar_t *p = t;
+    while (*p) {
+        while (*p == L'+' || *p == L' ') p++;
+        if (!*p) break;
+        wchar_t *tok = p;
+        while (*p && *p != L'+' && *p != L' ') p++;
+        if (*p) *p++ = 0; /* разбор без wcstok: у разных версий MinGW у него разные параметры */
         if (!wcscmp(tok, L"CTRL") || !wcscmp(tok, L"CONTROL")) *mods |= MOD_CONTROL;
         else if (!wcscmp(tok, L"ALT")) *mods |= MOD_ALT;
         else if (!wcscmp(tok, L"SHIFT")) *mods |= MOD_SHIFT;
