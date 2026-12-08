@@ -27,7 +27,7 @@
 #include <stdarg.h>
 
 #define APPNAME L"CornerBtn"
-#define APPVER L"2.20.0"
+#define APPVER L"2.21.0"
 #define IDI_APP 100
 #define MAXE 300
 #define NSEC 5
@@ -3569,6 +3569,12 @@ static void Rebuild(int sel) {
     SendMessageW(g_tree, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_tree, NULL, TRUE);
 }
+static struct { int sec, editIdx; Entry preset; } g_start = { -1, -1, { 0 } }; /* запрос на открытие настроек: раздел и пункт (из Проводника) */
+static int g_havePreset;
+static Entry g_preset;
+static HWND g_setHwnd;
+static wchar_t g_addq[16][1100]; /* очередь путей, присланных из Проводника */
+static int g_naddq;
 static int InsPos(int *depth) {
     int i = SelIdx();
     if (i < 0) { *depth = 0; return g_n; }
@@ -3620,6 +3626,7 @@ static void TreeCmd(HWND owner, int id) {
     case 415: {
         Entry e;
         memset(&e, 0, sizeof e);
+        if (g_havePreset) { e = g_preset; g_havePreset = 0; } /* путь из Проводника уже подставлен */
         if (EditEntryDlg(g_cur, 0, &e, newTitle[g_cur], owner)) {
             int dp, pos = InsPos(&dp);
             e.type = 0; e.depth = dp;
@@ -3748,7 +3755,7 @@ typedef struct {
     Act ta[3];
     HWND stTAct[3], chTDup;
     HWND eNames, chOvName, eOvCapSize, cbOvCapPos, eTpHlFg, cbTpName;
-    HWND cbBrDef, lbBrInst, lbBrMan, chFavOn, chFavFb, cbFavProxy, eFavProxy, eFavTmo;
+    HWND chShell, cbBrDef, lbBrInst, lbBrMan, chFavOn, chFavFb, cbFavProxy, eFavProxy, eFavTmo;
     Browser tmpBr[16], comb[56];
     int tmpNBr, ncomb;
     wchar_t tmpDef[520];
@@ -4288,6 +4295,61 @@ static void PgExcl(SetDlg *s, HWND pg, int PW, int PH) {
     Btn(pg, L"Добавить .exe…", PW - 166, y + 40, 150, 28, 504, 0);
     LinesToEdit(s->eRemote, g_remote, g_nremote);
 }
+/* ---------- пункт «Добавить в CornerBtn» в контекстном меню Проводника (для текущего пользователя) ---------- */
+static const wchar_t *const g_shellKeys[2] = { L"Software\\Classes\\*\\shell\\CornerBtn", L"Software\\Classes\\Directory\\shell\\CornerBtn" };
+static void ShellVerbCmd(wchar_t *out, int n) {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    _snwprintf(out, (size_t)n, L"\"%ls\" /add \"%%1\"", exe);
+    out[n - 1] = 0;
+}
+static int ShellVerbIsOn(void) { /* 0 нет, 1 есть и путь актуален, 2 есть, но путь к программе устарел */
+    int state = 0;
+    wchar_t want[MAX_PATH + 40], have[MAX_PATH + 40];
+    ShellVerbCmd(want, MAX_PATH + 40);
+    for (int i = 0; i < 2; i++) {
+        wchar_t kp[300];
+        _snwprintf(kp, 300, L"%ls\\command", g_shellKeys[i]);
+        kp[299] = 0;
+        HKEY k;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kp, 0, KEY_READ, &k) != ERROR_SUCCESS) return 0;
+        DWORD sz = sizeof have;
+        have[0] = 0;
+        RegQueryValueExW(k, NULL, NULL, NULL, (BYTE *)have, &sz);
+        RegCloseKey(k);
+        state = _wcsicmp(have, want) == 0 ? (state == 2 ? 2 : 1) : 2;
+    }
+    return state;
+}
+static void ShellVerbRegister(int on) {
+    wchar_t exe[MAX_PATH], cmd[MAX_PATH + 40], icon[MAX_PATH + 8];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    ShellVerbCmd(cmd, MAX_PATH + 40);
+    _snwprintf(icon, MAX_PATH + 8, L"\"%ls\",0", exe);
+    icon[MAX_PATH + 7] = 0;
+    for (int i = 0; i < 2; i++) {
+        wchar_t kp[300];
+        _snwprintf(kp, 300, L"%ls\\command", g_shellKeys[i]);
+        kp[299] = 0;
+        if (on) {
+            HKEY k;
+            const wchar_t *title = L"Добавить в CornerBtn";
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, g_shellKeys[i], 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
+                RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE *)title, (DWORD)((wcslen(title) + 1) * sizeof(wchar_t)));
+                RegSetValueExW(k, L"Icon", 0, REG_SZ, (const BYTE *)icon, (DWORD)((wcslen(icon) + 1) * sizeof(wchar_t)));
+                RegCloseKey(k);
+            }
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, kp, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
+                RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE *)cmd, (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
+                RegCloseKey(k);
+            }
+        } else {
+            RegDeleteKeyW(HKEY_CURRENT_USER, kp);
+            RegDeleteKeyW(HKEY_CURRENT_USER, g_shellKeys[i]);
+        }
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+}
 static void PgGen(SetDlg *s, HWND pg) {
     s->chAuto = Chkbox(pg, L"Запускать вместе с Windows", 12, 16, 500, 901, AutoGet());
     s->chDebug = Chkbox(pg, L"Журнал диагностики (CornerBtn.log рядом с программой)", 12, 50, 600, 902, g_debug);
@@ -4304,8 +4366,9 @@ static void PgGen(SetDlg *s, HWND pg) {
     }
     Btn(pg, L"Открыть файл настроек (.ini)", 12, 216, 300, 30, 903, 0);
     Btn(pg, L"Перечитать настройки из .ini", 12, 254, 300, 30, 904, 0);
-    Btn(pg, L"Скопировать журнал в буфер обмена", 12, 252, 300, 30, 905, 0);
-    Lbl(pg, L"CornerBtn версия " APPVER L"  ·  github.com/thzszaund/FastButton-win", 12, 306, 700, 20);
+    Btn(pg, L"Скопировать журнал в буфер обмена", 12, 292, 300, 30, 905, 0);
+    s->chShell = Chkbox(pg, L"Пункт «Добавить в CornerBtn» в контекстном меню Проводника (файлы и папки)", 12, 336, 700, 909, ShellVerbIsOn() != 0);
+    Lbl(pg, L"CornerBtn версия " APPVER L"  ·  github.com/thzszaund/FastButton-win", 12, 376, 700, 20);
 }
 
 static int SetApply(SetDlg *s) {
@@ -4404,6 +4467,7 @@ static int SetApply(SetDlg *s) {
         GetWindowTextW(s->eTpHlFg, b, 32); g_trayInfo.hlFg = ParseColor(b, g_trayInfo.hlFg);
         { int nm2 = (int)SendMessageW(s->cbTpName, CB_GETCURSEL, 0, 0); if (nm2 >= 0 && nm2 <= 2) g_trayInfo.nameMode = nm2; }
     }
+    { int want = Chk(s->chShell); if (want != (ShellVerbIsOn() != 0)) ShellVerbRegister(want); }
     {
         g_fav.on = Chk(s->chFavOn);
         g_fav.fallback = Chk(s->chFavFb);
@@ -4566,6 +4630,19 @@ static void SetCmd(Dlg *d, int id, int code) {
     case IDOK:
         if (SetApply(s)) { d->result = 1; d->done = 1; }
         break;
+    case 990: { /* запрос из Проводника: открыть раздел и добавить пункт либо изменить существующий */
+        if (g_start.sec < 0) break;
+        int sec = g_start.sec, ei = g_start.editIdx;
+        g_start.sec = -1;
+        TabCtrl_SetCurSel(s->tab, sec);
+        ShowWindow(s->page[s->cur], SW_HIDE);
+        s->cur = sec;
+        ShowWindow(s->page[sec], SW_SHOW);
+        g_cur = sec;
+        if (ei >= 0 && ei < g_n) { TreeView_SelectItem(g_tree, g_hti[ei]); TreeCmd(d->h, 418); }
+        else { g_havePreset = 1; g_preset = g_start.preset; TreeView_SelectItem(g_tree, NULL); TreeCmd(d->h, 415); }
+        break;
+    }
     case 951: SetApply(s); break;
     case IDCANCEL: d->done = 1; break;
     }
@@ -4588,7 +4665,10 @@ static LRESULT SetNotify(Dlg *d, NMHDR *nm) {
 static void ShowSettings(void) {
     static int busy = 0;
     static SetDlg s;
-    if (busy || g_modal) return;
+    if (busy || g_modal) {
+        if (busy && !g_modal && g_setHwnd && g_start.sec >= 0) { SetForegroundWindow(g_setHwnd); PostMessageW(g_setHwnd, WM_COMMAND, 990, 0); }
+        return;
+    }
     busy = 1;
     memcpy(g_bak, g_ent, sizeof g_ent);
     memcpy(g_bakn, g_cnt, sizeof g_cnt);
@@ -4641,6 +4721,8 @@ static void ShowSettings(void) {
     PgExcl(&s, s.page[TAB_EXCL], PW, PH);
     PgGen(&s, s.page[TAB_GEN]);
     g_cur = 0;
+    g_setHwnd = h;
+    if (g_start.sec >= 0) PostMessageW(h, WM_COMMAND, 990, 0);
     Btn(h, L"OK", cw - 296, ch - 40, 88, 30, IDOK, 1);
     Btn(h, L"Отмена", cw - 200, ch - 40, 88, 30, IDCANCEL, 0);
     Btn(h, L"Применить", cw - 104, ch - 40, 92, 30, 951, 0);
@@ -4651,7 +4733,59 @@ static void ShowSettings(void) {
     }
     FlushIconCache();
     g_cur = 0;
+    g_setHwnd = NULL;
+    g_start.sec = -1;
     busy = 0;
+}
+/* ---------- добавление файла/папки из контекстного меню Проводника ---------- */
+static int PathEq(const wchar_t *a, const wchar_t *b) { /* сравнение путей без учёта регистра, кавычек и завершающего «\» */
+    wchar_t x[1100], y[1100];
+    const wchar_t *src[2] = { a, b };
+    wchar_t *dst[2] = { x, y };
+    for (int k = 0; k < 2; k++) {
+        ExpandEnvironmentStringsW(src[k], dst[k], 1100);
+        Trim(dst[k]);
+        size_t l = wcslen(dst[k]);
+        if (l > 1 && dst[k][0] == L'"' && dst[k][l - 1] == L'"') { dst[k][l - 1] = 0; memmove(dst[k], dst[k] + 1, l * sizeof(wchar_t)); }
+        l = wcslen(dst[k]);
+        while (l > 3 && dst[k][l - 1] == L'\\') dst[k][--l] = 0;
+    }
+    return !_wcsicmp(x, y);
+}
+static void ProcessAdd(const wchar_t *path0) {
+    wchar_t path[1100];
+    cp(path, 1100, path0);
+    Trim(path);
+    size_t l = wcslen(path);
+    if (l > 1 && path[0] == L'"' && path[l - 1] == L'"') { path[l - 1] = 0; memmove(path, path + 1, l * sizeof(wchar_t)); }
+    DWORD at = GetFileAttributesW(path);
+    if (at == INVALID_FILE_ATTRIBUTES) { Balloon(L"Добавить в CornerBtn", L"Путь не найден."); return; }
+    for (int s = 0; s < NSEC; s++) { /* уже есть — открываем существующий пункт на редактирование */
+        if (s == SEC_BOOK) continue;
+        for (int i = 0; i < g_cnt[s]; i++)
+            if (g_ent[s][i].type == 0 && g_ent[s][i].action[0] && PathEq(g_ent[s][i].action, path)) {
+                g_start.sec = s;
+                g_start.editIdx = i;
+                ShowSettings();
+                return;
+            }
+    }
+    int isDir = (at & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const wchar_t *dot = wcsrchr(path, L'.');
+    const wchar_t *bn = wcsrchr(path, L'\\');
+    int sec = SEC_FILES;
+    if (isDir) sec = SEC_FOLDER;
+    else if (dot && (!_wcsicmp(dot, L".exe") || !_wcsicmp(dot, L".com") || !_wcsicmp(dot, L".lnk") || !_wcsicmp(dot, L".msi") || !_wcsicmp(dot, L".scr") || !_wcsicmp(dot, L".cpl") || !_wcsicmp(dot, L".msc"))) sec = SEC_PROG;
+    else if (IsScriptExt(path)) sec = SEC_SCRIPT;
+    Entry e;
+    memset(&e, 0, sizeof e);
+    cp(e.action, WSZ(e.action), path);
+    cp(e.name, WSZ(e.name), bn && bn[1] ? bn + 1 : path); /* название — имя файла или папки */
+    if (!isDir) { wchar_t *d2 = wcsrchr(e.name, L'.'); if (d2 && d2 != e.name) *d2 = 0; }
+    g_start.sec = sec;
+    g_start.editIdx = -1;
+    g_start.preset = e;
+    ShowSettings();
 }
 
 /* ---------- главное меню (кнопка и трей одинаковые) ---------- */
@@ -5708,6 +5842,27 @@ static LRESULT CALLBACK CtlProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MENUSELECT: OnMenuSelect(w, l); return 0;
     case WM_MENURBUTTONUP: OnMenuRButtonUp((int)w, (HMENU)l); return 0;
     case WM_HOTKEY: if (w == 77) ShowSearch(); return 0;
+    case WM_COPYDATA: { /* путь из пункта «Добавить в CornerBtn» контекстного меню Проводника */
+        const COPYDATASTRUCT *cd = (const COPYDATASTRUCT *)l;
+        if (cd && cd->dwData == 0xCB01 && cd->lpData && cd->cbData >= 2 && g_naddq < 16) {
+            size_t n = cd->cbData / sizeof(wchar_t);
+            if (n > 1099) n = 1099;
+            memcpy(g_addq[g_naddq], cd->lpData, n * sizeof(wchar_t));
+            g_addq[g_naddq][n] = 0;
+            g_naddq++;
+            PostMessageW(h, WM_APP + 42, 0, 0);
+        }
+        return TRUE;
+    }
+    case WM_APP + 42:
+        while (g_naddq > 0) {
+            wchar_t pth[1100];
+            cp(pth, 1100, g_addq[0]);
+            for (int i = 1; i < g_naddq; i++) cp(g_addq[i - 1], 1100, g_addq[i]);
+            g_naddq--;
+            ProcessAdd(pth);
+        }
+        return 0;
     case WM_FAVDONE: if (g_inMenu) g_favDirty = 1; else FlushIconCache(); return 0; /* значок сайта скачан: обновим значки пунктов */
     case WM_APP + 5: ShowSettings(); return 0;
     case WM_DISPLAYCHANGE: SetTimer(h, 9, 700, NULL); return 0;
@@ -5741,6 +5896,10 @@ static const wchar_t *const g_helpText =
     L"  CornerBtn.exe                          обычный запуск (кнопка, значок в трее, меню)\r\n"
     L"  CornerBtn.exe /osd \"Текст\" [параметры]  показать экранный текст (OSD) и завершиться;\r\n"
     L"                                         кнопка и значок в трее при этом не создаются\r\n"
+    L"  CornerBtn.exe /add \"путь\"              добавить файл или папку в меню: откроется окно настроек в нужном\r\n"
+    L"                                         разделе (если такой пункт уже есть — на его редактировании)\r\n"
+    L"  CornerBtn.exe /regshell                добавить в контекстное меню Проводника пункт «Добавить в CornerBtn»\r\n"
+    L"                                         (для текущего пользователя); /unregshell — убрать этот пункт\r\n"
     L"  CornerBtn.exe /help                    эта справка\r\n"
     L"\r\n"
     L"ФОРМАТ АРГУМЕНТОВ\r\n"
@@ -5957,13 +6116,14 @@ static int CliMain(void) { /* -1 — обычный запуск; иначе к�
         for (int i = 1; i < argc; i++) {
             wchar_t n0[40];
             const wchar_t *v0;
-            if (CliOpt(argv[i], n0, 40, &v0) && (!wcscmp(n0, L"osd") || !wcscmp(n0, L"help") || !wcscmp(n0, L"h") || !wcscmp(n0, L"?"))) any = 1;
+            if (CliOpt(argv[i], n0, 40, &v0) && (!wcscmp(n0, L"osd") || !wcscmp(n0, L"help") || !wcscmp(n0, L"h") || !wcscmp(n0, L"?") || !wcscmp(n0, L"add") || !wcscmp(n0, L"regshell") || !wcscmp(n0, L"unregshell"))) any = 1;
         }
         if (!any) { LocalFree(argv); return -1; }
     }
     OsdOpts o;
     OsdDefaults(&o);
-    int osd = 0, help = 0, outSet = 0, outWSet = 0;
+    int osd = 0, help = 0, outSet = 0, outWSet = 0, regsh = 0;
+    wchar_t addPath[1100] = L"";
     wchar_t err[300] = L"";
     for (int i = 1; i < argc && !err[0]; i++) {
         wchar_t nm[40];
@@ -5974,6 +6134,8 @@ static int CliMain(void) { /* -1 — обычный запуск; иначе к�
             continue;
         }
         if (!wcscmp(nm, L"help") || !wcscmp(nm, L"h") || !wcscmp(nm, L"?")) { help = 1; continue; }
+        if (!wcscmp(nm, L"regshell")) { regsh = 1; continue; }
+        if (!wcscmp(nm, L"unregshell")) { regsh = -1; continue; }
         if (!wcscmp(nm, L"osd")) {
             osd = 1;
             CliOpt(argv[i], nm, 40, &val);
@@ -5987,12 +6149,13 @@ static int CliMain(void) { /* -1 — обычный запуск; иначе к�
             else if (i + 1 < argc && (!wcscmp(argv[i + 1], L"0") || !wcscmp(argv[i + 1], L"1"))) o.bold = argv[++i][0] == L'1';
             continue;
         }
-        static const wchar_t *const withVal[] = { L"text", L"font", L"size", L"color", L"bg", L"bgopacity", L"opacity", L"outline", L"outlinew", L"pos", L"margin", L"padding", L"maxwidth", L"monitor", L"time" };
+        static const wchar_t *const withVal[] = { L"add", L"text", L"font", L"size", L"color", L"bg", L"bgopacity", L"opacity", L"outline", L"outlinew", L"pos", L"margin", L"padding", L"maxwidth", L"monitor", L"time" };
         int known = 0;
-        for (int k = 0; k < 15; k++) if (!wcscmp(nm, withVal[k])) known = 1;
+        for (int k = 0; k < 16; k++) if (!wcscmp(nm, withVal[k])) known = 1;
         if (!known) { _snwprintf(err, 300, L"Неизвестный параметр: %ls", argv[i]); break; }
         if (!val) { if (i + 1 < argc) val = argv[++i]; else { _snwprintf(err, 300, L"Для параметра %ls не указано значение.", argv[i]); break; } }
-        if (!wcscmp(nm, L"text")) { if (o.text[0]) wcsncat(o.text, L" ", 1999 - wcslen(o.text)); wcsncat(o.text, val, 1999 - wcslen(o.text)); }
+        if (!wcscmp(nm, L"add")) cp(addPath, 1100, val);
+        else if (!wcscmp(nm, L"text")) { if (o.text[0]) wcsncat(o.text, L" ", 1999 - wcslen(o.text)); wcsncat(o.text, val, 1999 - wcslen(o.text)); }
         else if (!wcscmp(nm, L"font")) cp(o.font, 64, val);
         else if (!wcscmp(nm, L"size")) o.size = Clamp(_wtoi(val), 8, 400);
         else if (!wcscmp(nm, L"color")) o.fg = ParseColor(val, o.fg);
@@ -6012,6 +6175,26 @@ static int CliMain(void) { /* -1 — обычный запуск; иначе к�
     if (help) { CliPrint(g_helpText); LocalFree(argv); return 0; }
     if (err[0]) { wchar_t m[400]; _snwprintf(m, 400, L"%ls\r\nСправка: CornerBtn.exe --help\r\n", err); m[399] = 0; CliPrint(m); LocalFree(argv); return 2; }
     LocalFree(argv);
+    if (regsh) {
+        ShellVerbRegister(regsh > 0);
+        CliPrint(regsh > 0 ? L"Пункт «Добавить в CornerBtn» добавлен в контекстное меню Проводника.\r\n" : L"Пункт «Добавить в CornerBtn» убран из контекстного меню Проводника.\r\n");
+        return 0;
+    }
+    if (addPath[0]) { /* файл или папка из Проводника: передаём уже запущенной программе, иначе запускаемся и обрабатываем сами */
+        HWND other = FindWindowW(L"CBCtl", NULL);
+        if (other) {
+            COPYDATASTRUCT cd;
+            DWORD_PTR res = 0;
+            cd.dwData = 0xCB01;
+            cd.cbData = (DWORD)((wcslen(addPath) + 1) * sizeof(wchar_t));
+            cd.lpData = addPath;
+            SendMessageTimeoutW(other, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 5000, &res);
+            return 0;
+        }
+        cp(g_addq[0], 1100, addPath);
+        g_naddq = 1;
+        return -1;
+    }
     if (!osd) return -1;
     if (!o.text[0]) { CliPrint(L"Не задан текст для OSD. Пример: CornerBtn.exe /osd \"Привет\"\r\nСправка: CornerBtn.exe --help\r\n"); return 2; }
     for (wchar_t *p = o.text; *p; p++) { /* \n в тексте — перенос строки */
@@ -6115,6 +6298,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, PWSTR cl, int ns) {
     if (fresh) SaveAll();
     RebuildBrowsers(1);
     if (g_hotkey[0]) { UINT hm, hv; ParseHotkey(g_hotkey, &hm, &hv); if (hv && !RegisterHotKey(g_ctl, 77, hm | MOD_NOREPEAT, hv)) Log(L"поиск: не удалось зарегистрировать горячую клавишу %ls", g_hotkey); }
+    { /* сообщения от второй копии программы (Проводник) допускаем и при разных уровнях прав */
+        typedef BOOL (WINAPI *PFN_CWMFE)(HWND, UINT, DWORD, void *);
+        PFN_CWMFE cwm = (PFN_CWMFE)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "ChangeWindowMessageFilterEx");
+        if (cwm) cwm(g_ctl, WM_COPYDATA, 1 /* MSGFLT_ALLOW */, NULL);
+    }
+    if (ShellVerbIsOn() == 2) ShellVerbRegister(1); /* программу переместили: обновляем путь в пункте Проводника */
+    if (g_naddq) PostMessageW(g_ctl, WM_APP + 42, 0, 0);
     DeskNumChanged();
     if (!TrayAdd() && !g_cfg.show) { /* без значка в трее скрытые кнопки не вернуть */
         g_cfg.show = 1;
