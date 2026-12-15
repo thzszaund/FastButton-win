@@ -27,7 +27,7 @@
 #include <stdarg.h>
 
 #define APPNAME L"CornerBtn"
-#define APPVER L"2.21.0"
+#define APPVER L"2.22.0"
 #define IDI_APP 100
 #define MAXE 300
 #define NSEC 5
@@ -3104,6 +3104,74 @@ static HWND Chkbox(HWND p, const wchar_t *t, int x, int y, int w, int id, int on
     SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
     return c;
 }
+/* ---- современный диалог выбора файла/папки: SetFolder всегда открывает именно заданное место, а не последнее использованное ---- */
+static const GUID CB_CLSID_FileOpenDialog = { 0xDC1C5A9C, 0xE88A, 0x4DDE, { 0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7 } };
+static const GUID CB_IID_IFileOpenDialog = { 0xD57C7288, 0xD4AD, 0x4768, { 0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60 } };
+static const GUID CB_IID_IShellItem = { 0x43826D1E, 0xE718, 0x42EE, { 0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE } };
+typedef HRESULT (WINAPI *PFN_SHCreateItem)(PCWSTR, IBindCtx *, REFIID, void **);
+/* folder=1 — выбор папки; filter — строка вида "Имя\0*.ext\0...\0" или NULL. Возвращает 1 выбрано, 0 отмена, -1 диалог недоступен */
+static int PickPath(HWND owner, int folder, const wchar_t *filter, const wchar_t *startPath, wchar_t *out, int n) {
+    IFileOpenDialog *dlg = NULL;
+    if (FAILED(CoCreateInstance(&CB_CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &CB_IID_IFileOpenDialog, (void **)&dlg)) || !dlg) return -1;
+    PFN_SHCreateItem mk = (PFN_SHCreateItem)(void *)GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHCreateItemFromParsingName");
+    DWORD opt = 0;
+    dlg->lpVtbl->GetOptions(dlg, &opt);
+    opt |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NODEREFERENCELINKS;
+    if (folder) opt |= FOS_PICKFOLDERS; else opt |= FOS_FILEMUSTEXIST;
+    dlg->lpVtbl->SetOptions(dlg, opt);
+    COMDLG_FILTERSPEC spec[16];
+    int ns = 0;
+    if (!folder && filter) {
+        const wchar_t *p = filter;
+        while (*p && ns < 16) {
+            spec[ns].pszName = p;
+            p += wcslen(p) + 1;
+            if (!*p) break;
+            spec[ns].pszSpec = p;
+            p += wcslen(p) + 1;
+            ns++;
+        }
+        if (ns) dlg->lpVtbl->SetFileTypes(dlg, (UINT)ns, spec);
+    }
+    /* стартовое место: папка пункта; для существующего файла — его папка и имя */
+    wchar_t dir[1100] = L"", name[300] = L"";
+    if (startPath && startPath[0]) {
+        DWORD at = GetFileAttributesW(startPath);
+        if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY)) cp(dir, WSZ(dir), startPath);
+        else {
+            wchar_t par[1100];
+            cp(par, WSZ(par), startPath);
+            wchar_t *sl = wcsrchr(par, L'\\');
+            if (sl) {
+                *sl = 0;
+                if (GetFileAttributesW(par) != INVALID_FILE_ATTRIBUTES) {
+                    cp(dir, WSZ(dir), par);
+                    if (at != INVALID_FILE_ATTRIBUTES && !folder) cp(name, WSZ(name), sl + 1 - par + startPath);
+                }
+            }
+        }
+    }
+    if (dir[0] && mk) {
+        IShellItem *si = NULL;
+        if (SUCCEEDED(mk(dir, NULL, &CB_IID_IShellItem, (void **)&si)) && si) {
+            dlg->lpVtbl->SetFolder(dlg, si); /* именно эта папка, без учёта «последней использованной» */
+            si->lpVtbl->Release(si);
+        }
+    }
+    if (name[0]) dlg->lpVtbl->SetFileName(dlg, name);
+    int res = 0;
+    HRESULT hr = dlg->lpVtbl->Show(dlg, owner);
+    if (SUCCEEDED(hr)) {
+        IShellItem *it = NULL;
+        if (SUCCEEDED(dlg->lpVtbl->GetResult(dlg, &it)) && it) {
+            PWSTR ps = NULL;
+            if (SUCCEEDED(it->lpVtbl->GetDisplayName(it, SIGDN_FILESYSPATH, &ps)) && ps) { cp(out, (size_t)n, ps); CoTaskMemFree(ps); res = 1; }
+            it->lpVtbl->Release(it);
+        }
+    }
+    dlg->lpVtbl->Release(dlg);
+    return res;
+}
 static void BrowseNorm(const wchar_t *in, wchar_t *out, int n) { /* путь из поля: переменные окружения, без кавычек */
     wchar_t t[1100];
     out[0] = 0;
@@ -3119,6 +3187,8 @@ static int BrowseOpenAt(HWND owner, const wchar_t *filter, const wchar_t *cur, w
     wchar_t c[1100], dir[1100] = L"";
     out[0] = 0;
     BrowseNorm(cur, c, 1100);
+    { int pr = PickPath(owner, 0, filter, c, out, n); if (pr >= 0) return pr; } /* новый диалог; если недоступен — старый ниже */
+    out[0] = 0;
     if (c[0]) {
         DWORD at = GetFileAttributesW(c);
         if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY)) cp(dir, WSZ(dir), c);
@@ -3150,6 +3220,7 @@ static int BrowseDirAt(HWND owner, const wchar_t *cur, wchar_t *out) {
     BROWSEINFOW bi;
     wchar_t c[1100];
     BrowseNorm(cur, c, 1100);
+    { int pr = PickPath(owner, 1, NULL, c, out, MAX_PATH); if (pr >= 0) return pr; }
     if (c[0] && GetFileAttributesW(c) == INVALID_FILE_ATTRIBUTES) { /* нет такой папки: берём родительскую */
         wchar_t *sl = wcsrchr(c, L'\\');
         if (sl) *sl = 0; else c[0] = 0;
@@ -3167,8 +3238,29 @@ static int BrowseDirAt(HWND owner, const wchar_t *cur, wchar_t *out) {
     return ok;
 }
 
-enum { ED_NAME = 601, ED_ACT, ED_PATH, ED_ARGS, ED_INTERP, ED_ICON, ED_NOTE, ED_ADMIN, ED_HIDE, ED_BFILE, ED_BDIR, ED_BINTERP, ED_BICON, ED_BROWSER };
-typedef struct { Dlg d; int sec, type; Entry e; HWND eName, cb, ePath, eArgs, eInterp, eIcon, eNote, chAdmin, chHide, cbBr; wchar_t lastAuto[128]; } EntDlg;
+enum { ED_NAME = 601, ED_ACT, ED_PATH, ED_ARGS, ED_INTERP, ED_ICON, ED_NOTE, ED_ADMIN, ED_HIDE, ED_BFILE, ED_BDIR, ED_BINTERP, ED_BICON, ED_BROWSER, ED_CAT, ED_NEWCAT };
+typedef struct { Dlg d; int sec, type; Entry e; HWND eName, cb, ePath, eArgs, eInterp, eIcon, eNote, chAdmin, chHide, cbBr, cbCat, eNewCat; wchar_t lastAuto[128]; } EntDlg;
+static int g_entAdd, g_catDefault, g_catPick; /* окно добавления нового пункта: выбор категории (-1 — корень раздела) */
+static wchar_t g_newCat[128];
+static int ParentCatOf(int i) { /* ближайшая категория выше по уровню */
+    for (int j = i - 1; j >= 0; j--) if (g_e[j].type == 1 && g_e[j].depth < g_e[i].depth) return j;
+    return -1;
+}
+static void FillCatCombo(HWND cb, int def) {
+    int pos = (int)SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"(без категории — в корень раздела)");
+    SendMessageW(cb, CB_SETITEMDATA, (WPARAM)pos, (LPARAM)-1);
+    int sel = 0;
+    for (int i = 0; i < g_n; i++) {
+        if (g_e[i].type != 1) continue;
+        wchar_t t[200] = L"";
+        for (int k = 0; k < g_e[i].depth && k < 7; k++) wcsncat(t, L"      ", 199 - wcslen(t));
+        wcsncat(t, g_e[i].name, 199 - wcslen(t));
+        pos = (int)SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)t);
+        SendMessageW(cb, CB_SETITEMDATA, (WPARAM)pos, (LPARAM)i);
+        if (i == def) sel = pos;
+    }
+    SendMessageW(cb, CB_SETCURSEL, (WPARAM)sel, 0);
+}
 
 /* имя из пути подставляется, только если поле пустое или в нём наша прошлая подстановка;
    если пользователь ввёл имя сам, оно не трогается */
@@ -3353,6 +3445,12 @@ static void EntCmd(Dlg *d, int id, int code) {
     }
     case IDOK: {
         Entry *e = &a->e;
+        if (a->cbCat) { /* выбранная категория и название новой */
+            int cs = (int)SendMessageW(a->cbCat, CB_GETCURSEL, 0, 0);
+            g_catPick = cs >= 0 ? (int)SendMessageW(a->cbCat, CB_GETITEMDATA, (WPARAM)cs, 0) : -1;
+            GetWindowTextW(a->eNewCat, g_newCat, 128);
+            Trim(g_newCat);
+        }
         GetWindowTextW(a->eName, e->name, 128);
         Trim(e->name);
         if (!e->name[0] && a->type == 0 && a->ePath) { /* имя не введено: берём из пути */
@@ -3415,7 +3513,7 @@ static int EditEntryDlg(int sec, int type, Entry *e, const wchar_t *title, HWND 
     a.type = type;
     a.e = *e;
     int rows = (type == 1) ? 2 : (sec == SEC_FOLDER ? 4 : (sec == SEC_FILES ? 5 : 6));
-    int ch = 12 + rows * 56 + ((sec == SEC_SCRIPT && type == 0) ? 54 : 0) + 44;
+    int ch = 12 + rows * 56 + ((sec == SEC_SCRIPT && type == 0) ? 54 : 0) + ((type == 0 && g_entAdd) ? 112 : 0) + 44;
     NewDlg(&a.d, title, 520, ch);
     a.d.oncmd = EntCmd;
     HWND h = a.d.h;
@@ -3424,6 +3522,15 @@ static int EditEntryDlg(int sec, int type, Entry *e, const wchar_t *title, HWND 
     a.eName = Edt(h, 12, y + 20, 496, 24, ED_NAME);
     SetWindowTextW(a.eName, e->name);
     y += 56;
+    if (type == 0 && g_entAdd) { /* куда добавить: существующая категория или новая */
+        Lbl(h, L"Добавить в категорию:", 12, y, 496, 18);
+        a.cbCat = Mk(h, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0, 12, y + 20, 496, 300, ED_CAT);
+        FillCatCombo(a.cbCat, g_catDefault);
+        y += 56;
+        Lbl(h, L"Или создать новую категорию (внутри выбранной выше; необязательно):", 12, y, 496, 18);
+        a.eNewCat = Edt(h, 12, y + 20, 496, 24, ED_NEWCAT);
+        y += 56;
+    }
     if (type == 0) {
         if (sec == SEC_PROG) {
             Lbl(h, L"Действие:", 12, y, 496, 18);
@@ -3627,8 +3734,29 @@ static void TreeCmd(HWND owner, int id) {
         Entry e;
         memset(&e, 0, sizeof e);
         if (g_havePreset) { e = g_preset; g_havePreset = 0; } /* путь из Проводника уже подставлен */
-        if (EditEntryDlg(g_cur, 0, &e, newTitle[g_cur], owner)) {
-            int dp, pos = InsPos(&dp);
+        int sel0 = SelIdx(), defCat = -1;
+        if (sel0 >= 0) defCat = g_e[sel0].type == 1 ? sel0 : ParentCatOf(sel0);
+        g_entAdd = 1; g_catDefault = defCat; g_catPick = defCat; g_newCat[0] = 0;
+        int okAdd = EditEntryDlg(g_cur, 0, &e, newTitle[g_cur], owner);
+        g_entAdd = 0;
+        if (okAdd) {
+            int dp, pos;
+            if (g_catPick == defCat && !g_newCat[0]) pos = InsPos(&dp); /* как раньше: рядом с выделенным пунктом */
+            else { /* в выбранную категорию (и, если задано, во вновь созданную внутри неё) */
+                int parent = g_catPick >= 0 && g_catPick < g_n && g_e[g_catPick].type == 1 ? g_catPick : -1;
+                dp = parent >= 0 ? g_e[parent].depth + 1 : 0;
+                pos = parent >= 0 ? EndOf(parent) : g_n;
+                if (g_newCat[0] && g_n + 2 <= MAXE && dp + 1 <= MAXD) {
+                    Entry c;
+                    memset(&c, 0, sizeof c);
+                    cp(c.name, WSZ(c.name), g_newCat);
+                    c.type = 1;
+                    c.depth = dp;
+                    InsertAt(pos, &c);
+                    pos++;
+                    dp++;
+                }
+            }
             e.type = 0; e.depth = dp;
             InsertAt(pos, &e);
             ns = pos; chg = 1;
